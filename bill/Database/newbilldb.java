@@ -1,0 +1,170 @@
+package bill.Database;
+
+import home.Database.homedb;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.LocalDate;
+
+import javax.swing.table.DefaultTableModel;
+
+public class newbilldb {
+
+    public static Long saveBill(String name, String address, Long phone, String gstin, String hsn,
+            Double total, Double cgst, Double sgst, Double grandTotal, DefaultTableModel model)
+            throws SQLException {
+
+        ensureTable();
+
+        try (Connection con = homedb.getConnection()) {
+            con.setAutoCommit(false);
+
+            try {
+                Long billNo;
+                try (Statement statement = con.createStatement()) {
+                    statement.execute("lock table bill in exclusive mode");
+                    try (ResultSet rs = statement.executeQuery("select nvl(max(bill_no), 0) + 1 from bill")) {
+                        rs.next();
+                        billNo = rs.getLong(1);
+                    }
+                }
+
+                String billName = name.trim() + "_" + LocalDate.now() + "_" + billNo;
+                String insertBill = "insert into bill "
+                        + "(sno, bill_no, bill_name, bill_date, customer_name, customer_address, phone, gstin, hsn_code, "
+                        + "total_amount, cgst, sgst, grand_total) "
+                        + "values (?, ?, ?, sysdate, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                try (PreparedStatement insert = con.prepareStatement(insertBill)) {
+                    insert.setLong(1, billNo);
+                    insert.setLong(2, billNo);
+                    insert.setString(3, billName);
+                    insert.setString(4, name);
+                    insert.setString(5, address);
+                    insert.setObject(6, phone);
+                    insert.setString(7, gstin);
+                    insert.setString(8, hsn);
+                    insert.setDouble(9, total);
+                    insert.setDouble(10, cgst);
+                    insert.setDouble(11, sgst);
+                    insert.setDouble(12, grandTotal);
+                    insert.executeUpdate();
+                }
+
+                Long billId;
+                try (PreparedStatement findBill = con.prepareStatement(
+                        "select bill_id from bill where bill_no = ?")) {
+                    findBill.setLong(1, billNo);
+                    try (ResultSet rs = findBill.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new SQLException("Saved bill could not be found");
+                        }
+                        billId = rs.getLong(1);
+                    }
+                }
+
+                String insertItem = "insert into bill_item "
+                        + "(bill_id, sno, item_name, description, quantity, amount, item_total) "
+                        + "values (?, ?, ?, ?, ?, ?, ?)";
+
+                try (PreparedStatement insert = con.prepareStatement(insertItem)) {
+                    for (int i = 0; i < model.getRowCount(); i++) {
+                        int serialNumber = Integer.parseInt(String.valueOf(model.getValueAt(i, 0)));
+                        double quantity = Double.parseDouble(String.valueOf(model.getValueAt(i, 3)));
+                        double amount = Double.parseDouble(String.valueOf(model.getValueAt(i, 4)));
+                        insert.setLong(1, billId);
+                        insert.setInt(2, serialNumber);
+                        insert.setString(3, String.valueOf(model.getValueAt(i, 1)));
+                        insert.setString(4, String.valueOf(model.getValueAt(i, 2)));
+                        insert.setDouble(5, quantity);
+                        insert.setDouble(6, amount);
+                        insert.setDouble(7, quantity * amount);
+                        insert.executeUpdate();
+                    }
+                }
+
+                con.commit();
+                return billNo;
+            } catch (SQLException | NumberFormatException ex) {
+                con.rollback();
+                if (ex instanceof SQLException) {
+                    throw (SQLException) ex;
+                }
+                throw new SQLException("Invalid bill item quantity or amount", ex);
+            } finally {
+                con.setAutoCommit(true);
+            }
+        }
+    }
+
+    public static Long getNextBillNo() throws SQLException {
+        ensureTable();
+        try (Connection con = homedb.getConnection();
+             Statement statement = con.createStatement();
+             ResultSet rs = statement.executeQuery("select nvl(max(bill_no), 0) + 1 from bill")) {
+            rs.next();
+            return rs.getLong(1);
+        }
+    }
+
+    public static void ensureTable() throws SQLException {
+
+        String createBill = "begin execute immediate "
+                + "'create table bill (bill_id number generated by default as identity, sno number, bill_no number, "
+                + "bill_name varchar2(300), bill_date date, customer_name varchar2(100), "
+                + "customer_address varchar2(255), phone number(15), gstin varchar2(20), hsn_code varchar2(50), "
+                + "total_amount number(12,2), cgst number(12,2), sgst number(12,2), grand_total number(12,2), "
+                + "constraint bill_pk primary key (bill_id), constraint bill_no_uk unique (bill_no))'; "
+                + "exception when others then if sqlcode != -955 then raise; end if; end;";
+        String createBillItem = "begin execute immediate "
+                + "'create table bill_item (bill_id number, sno number, item_name varchar2(100), "
+                + "description varchar2(255), quantity number(10,2), amount number(12,2), item_total number(12,2), "
+                + "constraint bill_item_pk primary key (bill_id, sno), "
+                + "constraint bill_item_fk foreign key (bill_id) references bill(bill_id))'; "
+                + "exception when others then if sqlcode != -955 then raise; end if; end;";
+        try (Connection con = homedb.getConnection();
+             Statement statement = con.createStatement()) {
+            statement.execute(createBill);
+            statement.execute(createBillItem);
+            addColumn(statement, "bill", "sno number");
+            addColumn(statement, "bill", "bill_no number");
+            addColumn(statement, "bill", "bill_name varchar2(300)");
+            addColumn(statement, "bill", "bill_date date");
+            addColumn(statement, "bill_item", "item_total number(12,2)");
+
+            statement.executeUpdate("update bill set sno = bill_id where sno is null");
+            statement.executeUpdate("update bill set bill_no = bill_id where bill_no is null");
+            statement.executeUpdate("update bill set bill_name = customer_name || '_' || "
+                    + "to_char(sysdate, 'YYYY-MM-DD') || '_' || bill_no where bill_name is null");
+            statement.executeUpdate("update bill set bill_date = sysdate where bill_date is null");
+            statement.executeUpdate("update bill_item set item_total = quantity * amount where item_total is null");
+
+            try {
+                statement.execute("alter table bill add constraint bill_no_uk unique (bill_no)");
+            } catch (SQLException ex) {
+                if (ex.getErrorCode() != 2261 && ex.getErrorCode() != 2264) {
+                    throw ex;
+                }
+            }
+            try {
+                statement.execute("alter table bill_item add constraint bill_item_pk primary key (bill_id, sno)");
+            } catch (SQLException ex) {
+                if (ex.getErrorCode() != 2260) {
+                    throw ex;
+                }
+            }
+        }
+    }
+
+    private static void addColumn(Statement statement, String table, String column) throws SQLException {
+        try {
+            statement.execute("alter table " + table + " add (" + column + ")");
+        } catch (SQLException ex) {
+            if (ex.getErrorCode() != 1430) {
+                throw ex;
+            }
+        }
+    }
+}
